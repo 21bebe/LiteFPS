@@ -36,7 +36,8 @@ struct Settings {
     int show = SHOW_FPS;
     bool visible = true;
     bool allMonitors = false;  // サブモニタのゲームでも表示
-    std::vector<std::wstring> games;
+    std::vector<std::wstring> games;      // 登録ゲーム (登録ゲームのみモードで使う)
+    std::vector<std::wstring> blacklist;  // 表示しないアプリ (どのモードでも優先)
 } g_cfg;
 
 static wchar_t g_iniPath[MAX_PATH];
@@ -44,6 +45,23 @@ static wchar_t g_logPath[MAX_PATH];
 static bool g_debug = false;
 static bool g_forceKernel = false;  // デバッグ用: DxgKrnl経路だけで計測
 static wchar_t g_exePath[MAX_PATH];
+
+// exe名のリストは ini に "a.exe|b.exe" の形で保存する
+static void LoadList(const wchar_t* key, std::vector<std::wstring>& v) {
+    wchar_t buf[8192];
+    GetPrivateProfileStringW(L"LiteFPS", key, L"", buf, 8192, g_iniPath);
+    v.clear();
+    std::wstring cur;
+    for (const wchar_t* p = buf; ; p++) {
+        if (*p == L'|' || *p == 0) { if (!cur.empty()) v.push_back(cur); cur.clear(); if (!*p) break; }
+        else cur += *p;
+    }
+}
+static void SaveList(const wchar_t* key, const std::vector<std::wstring>& v) {
+    std::wstring j;
+    for (auto& g : v) { if (!j.empty()) j += L'|'; j += g; }
+    WritePrivateProfileStringW(L"LiteFPS", key, j.c_str(), g_iniPath);
+}
 
 static void LoadSettings() {
     g_cfg.mode = GetPrivateProfileIntW(L"LiteFPS", L"mode", MODE_AUTO, g_iniPath);
@@ -54,15 +72,8 @@ static void LoadSettings() {
     g_cfg.allMonitors = GetPrivateProfileIntW(L"LiteFPS", L"all_monitors", 0, g_iniPath) != 0;
     g_debug = GetPrivateProfileIntW(L"LiteFPS", L"debug", 0, g_iniPath) != 0;
     g_forceKernel = GetPrivateProfileIntW(L"LiteFPS", L"force_kernel", 0, g_iniPath) != 0;
-    wchar_t buf[8192];
-    GetPrivateProfileStringW(L"LiteFPS", L"games", L"", buf, 8192, g_iniPath);
-    g_cfg.games.clear();
-    std::wstring s(buf), cur;
-    for (wchar_t c : s) {
-        if (c == L'|') { if (!cur.empty()) g_cfg.games.push_back(cur); cur.clear(); }
-        else cur += c;
-    }
-    if (!cur.empty()) g_cfg.games.push_back(cur);
+    LoadList(L"games", g_cfg.games);
+    LoadList(L"blacklist", g_cfg.blacklist);
 }
 
 static void SaveSettings() {
@@ -73,19 +84,22 @@ static void SaveSettings() {
     swprintf(n, 32, L"%d", g_cfg.show);  WritePrivateProfileStringW(L"LiteFPS", L"show", n, g_iniPath);
     WritePrivateProfileStringW(L"LiteFPS", L"visible", g_cfg.visible ? L"1" : L"0", g_iniPath);
     WritePrivateProfileStringW(L"LiteFPS", L"all_monitors", g_cfg.allMonitors ? L"1" : L"0", g_iniPath);
-    std::wstring j;
-    for (auto& g : g_cfg.games) { if (!j.empty()) j += L'|'; j += g; }
-    WritePrivateProfileStringW(L"LiteFPS", L"games", j.c_str(), g_iniPath);
+    SaveList(L"games", g_cfg.games);
+    SaveList(L"blacklist", g_cfg.blacklist);
 }
 
-static bool IsRegistered(const std::wstring& exe) {
-    return std::find(g_cfg.games.begin(), g_cfg.games.end(), exe) != g_cfg.games.end();
+static bool InList(const std::vector<std::wstring>& v, const std::wstring& exe) {
+    return std::find(v.begin(), v.end(), exe) != v.end();
 }
-static bool ToggleGame(const std::wstring& exe) {  // 戻り値: 登録後ならtrue
-    auto it = std::find(g_cfg.games.begin(), g_cfg.games.end(), exe);
-    if (it != g_cfg.games.end()) { g_cfg.games.erase(it); SaveSettings(); return false; }
-    g_cfg.games.push_back(exe); SaveSettings(); return true;
+static bool IsRegistered(const std::wstring& exe) { return InList(g_cfg.games, exe); }
+static bool IsBlacklisted(const std::wstring& exe) { return InList(g_cfg.blacklist, exe); }
+static bool ToggleIn(std::vector<std::wstring>& v, const std::wstring& exe) {  // 戻り値: 追加後ならtrue
+    auto it = std::find(v.begin(), v.end(), exe);
+    if (it != v.end()) { v.erase(it); SaveSettings(); return false; }
+    v.push_back(exe); SaveSettings(); return true;
 }
+static bool ToggleGame(const std::wstring& exe) { return ToggleIn(g_cfg.games, exe); }
+static bool ToggleBlacklist(const std::wstring& exe) { return ToggleIn(g_cfg.blacklist, exe); }
 
 // ---------------------------------------------------------------- フレーム記録
 constexpr int RING = 1024;   // 1プロセス・1ソースあたりの保持フレーム数
@@ -414,12 +428,13 @@ static bool SetAutostart(bool on) {
 // ---------------------------------------------------------------- オーバーレイ
 #define WM_TRAY (WM_APP + 1)
 enum {
-    HK_TOGGLE = 1, HK_GAME = 2, HK_POS = 3,
+    HK_TOGGLE = 1, HK_GAME = 2, HK_POS = 3, HK_BLOCK = 4,
     ID_VISIBLE = 100, ID_MODE_AUTO, ID_MODE_LIST, ID_AUTOSTART, ID_EXIT, ID_ALLMON,
     ID_SHOW_BASE = 200,   // + bit index
     ID_POS_BASE = 300,    // + pos
     ID_SIZE_BASE = 400,   // + size
     ID_GAME_BASE = 1000,  // + index
+    ID_BL_BASE = 2000,    // + index (表示しないアプリ)
 };
 
 struct Line { std::wstring label, value; COLORREF color; };
@@ -432,7 +447,7 @@ static ULONGLONG g_toastUntil = 0;
 static NOTIFYICONDATAW g_nid;
 static UINT g_msgTaskbarCreated;
 static bool g_autostart = false;
-static std::vector<std::wstring> g_menuGames;
+static std::vector<std::wstring> g_menuGames, g_menuBlock;
 static std::wstring g_selfExe;
 static int g_pad, g_lineH;
 
@@ -666,7 +681,9 @@ static void Tick() {
     MONITORINFO mi{ sizeof(mi) };
     GetMonitorInfoW(mon, &mi);
     if (g_cfg.visible && fg && fg != g_overlay && fg != g_main && !IsShellWindow(fg) && (onPrimary || g_cfg.allMonitors)) {
-        if (g_cfg.mode == MODE_LIST) {
+        if (IsBlacklisted(ExeName(pid))) {
+            // 表示しないアプリ
+        } else if (g_cfg.mode == MODE_LIST) {
             std::wstring exe = ExeName(pid);
             if (!exe.empty() && IsRegistered(exe)) { show = true; st = GetStats(pid); }
         } else {
@@ -768,6 +785,24 @@ static void ShowMenu() {
     AppendMenuW(games, MF_STRING | MF_GRAYED, 0, L"ゲーム中に Ctrl+Alt+G でも登録/解除");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)games, L"ゲーム登録");
 
+    HMENU block = CreatePopupMenu();
+    g_menuBlock.clear();
+    AppendMenuW(block, MF_STRING | MF_GRAYED, 0, running.empty() ? L"(描画中のアプリなし)" : L"描画中のアプリ (クリックで追加/解除)");
+    for (auto& e : running) {
+        AppendMenuW(block, MF_STRING | (IsBlacklisted(e) ? MF_CHECKED : 0), ID_BL_BASE + g_menuBlock.size(), e.c_str());
+        g_menuBlock.push_back(e);
+    }
+    AppendMenuW(block, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(block, MF_STRING | MF_GRAYED, 0, g_cfg.blacklist.empty() ? L"(表示しないアプリなし)" : L"表示しないアプリ (クリックで解除)");
+    for (auto& e : g_cfg.blacklist) {
+        if (std::find(running.begin(), running.end(), e) != running.end()) continue;
+        AppendMenuW(block, MF_STRING | MF_CHECKED, ID_BL_BASE + g_menuBlock.size(), e.c_str());
+        g_menuBlock.push_back(e);
+    }
+    AppendMenuW(block, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(block, MF_STRING | MF_GRAYED, 0, L"ゲーム中に Ctrl+Alt+B でも追加/解除");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)block, L"表示しないアプリ");
+
     HMENU items = CreatePopupMenu();
     const wchar_t* names[] = { L"FPS", L"フレームタイム", L"1% Low", L"CPU使用率", L"GPU使用率", L"GPU温度" };
     for (int i = 0; i < 6; i++)
@@ -809,6 +844,10 @@ static void OnCommand(int id) {
         const std::wstring& e = g_menuGames[id - ID_GAME_BASE];
         Toast((ToggleGame(e) ? L"登録: " : L"解除: ") + e);
     }
+    else if (id >= ID_BL_BASE && id < ID_BL_BASE + (int)g_menuBlock.size()) {
+        const std::wstring& e = g_menuBlock[id - ID_BL_BASE];
+        Toast((ToggleBlacklist(e) ? L"表示しない: " : L"表示する: ") + e);
+    }
     else if (id == ID_AUTOSTART) {
         if (SetAutostart(!g_autostart)) g_autostart = !g_autostart;
         else MessageBoxW(g_main, L"自動起動の設定に失敗しました。", L"LiteFPS", MB_ICONWARNING);
@@ -828,6 +867,14 @@ static void OnHotkey(int id) {
         std::wstring e = pid ? ExeName(pid) : L"";
         if (e.empty() || e == L"explorer.exe" || e == g_selfExe) Toast(L"登録できないアプリです");
         else Toast((ToggleGame(e) ? L"登録: " : L"解除: ") + e);
+    }
+    else if (id == HK_BLOCK) {
+        HWND fg = GetForegroundWindow();
+        DWORD pid = 0;
+        if (fg) GetWindowThreadProcessId(fg, &pid);
+        std::wstring e = pid ? ExeName(pid) : L"";
+        if (e.empty() || e == L"explorer.exe" || e == g_selfExe) Toast(L"このアプリは対象外です");
+        else Toast((ToggleBlacklist(e) ? L"表示しない: " : L"表示する: ") + e);
     }
     SaveSettings();
     Tick();
@@ -925,6 +972,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     RegisterHotKey(g_main, HK_TOGGLE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'O');
     RegisterHotKey(g_main, HK_GAME, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'G');
     RegisterHotKey(g_main, HK_POS, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'P');
+    RegisterHotKey(g_main, HK_BLOCK, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'B');
 
     g_autostart = AutostartEnabled();
     if (g_autostart && !firstRun) SetAutostart(true);  // exeの場所やタスク設定を最新に保つ

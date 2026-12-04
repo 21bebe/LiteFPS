@@ -28,8 +28,12 @@ int main(int argc, char** argv) {
     wc.style = CS_OWNDC;
     RegisterClassA(&wc);
     int W = GetSystemMetrics(SM_CXSCREEN), H = GetSystemMetrics(SM_CYSCREEN);
-    HWND hwnd = CreateWindowExA(0, "lfps_test", gl ? "LiteFPS test GL" : "LiteFPS test DX11", WS_POPUP | WS_VISIBLE,
-                                0, 0, W, H, nullptr, nullptr, wc.hInstance, nullptr);
+    bool windowed = argc > 4 && !strcmp(argv[4], "win");  // ウィンドウモード (300,200 に 800x600)
+    HWND hwnd = windowed
+        ? CreateWindowExA(0, "lfps_test", gl ? "LiteFPS test GL" : "LiteFPS test DX11", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                          300, 200, 800, 600, nullptr, nullptr, wc.hInstance, nullptr)
+        : CreateWindowExA(0, "lfps_test", gl ? "LiteFPS test GL" : "LiteFPS test DX11", WS_POPUP | WS_VISIBLE,
+                          0, 0, W, H, nullptr, nullptr, wc.hInstance, nullptr);
     auto grabFocus = [&]() {  // フォアグラウンドロック回避: 前面スレッドに入力をアタッチ
         HWND f = GetForegroundWindow(); if (f == hwnd) return;
         DWORD ft = GetWindowThreadProcessId(f, nullptr), me = GetCurrentThreadId();

@@ -35,6 +35,7 @@ struct Settings {
     int size = 1;
     int show = SHOW_FPS;
     bool visible = true;
+    bool allMonitors = false;  // サブモニタのゲームでも表示
     std::vector<std::wstring> games;
 } g_cfg;
 
@@ -50,6 +51,7 @@ static void LoadSettings() {
     g_cfg.size = GetPrivateProfileIntW(L"LiteFPS", L"size", 1, g_iniPath) % 3;
     g_cfg.show = GetPrivateProfileIntW(L"LiteFPS", L"show", SHOW_FPS, g_iniPath);
     g_cfg.visible = GetPrivateProfileIntW(L"LiteFPS", L"visible", 1, g_iniPath) != 0;
+    g_cfg.allMonitors = GetPrivateProfileIntW(L"LiteFPS", L"all_monitors", 0, g_iniPath) != 0;
     g_debug = GetPrivateProfileIntW(L"LiteFPS", L"debug", 0, g_iniPath) != 0;
     g_forceKernel = GetPrivateProfileIntW(L"LiteFPS", L"force_kernel", 0, g_iniPath) != 0;
     wchar_t buf[8192];
@@ -70,6 +72,7 @@ static void SaveSettings() {
     swprintf(n, 32, L"%d", g_cfg.size);  WritePrivateProfileStringW(L"LiteFPS", L"size", n, g_iniPath);
     swprintf(n, 32, L"%d", g_cfg.show);  WritePrivateProfileStringW(L"LiteFPS", L"show", n, g_iniPath);
     WritePrivateProfileStringW(L"LiteFPS", L"visible", g_cfg.visible ? L"1" : L"0", g_iniPath);
+    WritePrivateProfileStringW(L"LiteFPS", L"all_monitors", g_cfg.allMonitors ? L"1" : L"0", g_iniPath);
     std::wstring j;
     for (auto& g : g_cfg.games) { if (!j.empty()) j += L'|'; j += g; }
     WritePrivateProfileStringW(L"LiteFPS", L"games", j.c_str(), g_iniPath);
@@ -412,7 +415,7 @@ static bool SetAutostart(bool on) {
 #define WM_TRAY (WM_APP + 1)
 enum {
     HK_TOGGLE = 1, HK_GAME = 2, HK_POS = 3,
-    ID_VISIBLE = 100, ID_MODE_AUTO, ID_MODE_LIST, ID_AUTOSTART, ID_EXIT,
+    ID_VISIBLE = 100, ID_MODE_AUTO, ID_MODE_LIST, ID_AUTOSTART, ID_EXIT, ID_ALLMON,
     ID_SHOW_BASE = 200,   // + bit index
     ID_POS_BASE = 300,    // + pos
     ID_SIZE_BASE = 400,   // + size
@@ -514,6 +517,8 @@ static void BuildLines(const Stats* st) {
 // 背景なし: 文字 + 黒い縁取りだけを、ピクセル単位の透明度付きで描く (UpdateLayeredWindow)
 struct Seg { std::wstring text; int x, y; COLORREF color; };
 
+static RECT g_area;  // オーバーレイを置く範囲 (ゲーム画面。ゲームがない時はメインモニタ)
+
 static void LayoutOverlay() {
     EnsureFont();
     const int o = std::max(1, g_lineH / 12);   // 縁取りの太さ
@@ -597,10 +602,8 @@ static void LayoutOverlay() {
         bits[i * 4 + 3] = (BYTE)a;
     }
 
-    MONITORINFO mi{ sizeof(mi) };
-    GetMonitorInfoW(MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY), &mi);
-    RECT m = mi.rcMonitor;
-    int margin = g_pad * 2, x, py;
+    RECT m = g_area;
+    int margin = g_pad, x, py;
     switch (g_cfg.pos) {
         case 0: x = m.left + margin; py = m.top + margin; break;
         case 1: x = (m.left + m.right - w) / 2; py = m.top + margin; break;
@@ -629,15 +632,15 @@ static bool IsShellWindow(HWND w) {
 }
 
 static std::wstring ExeName(DWORD pid);
-static void DebugDump(HWND fg, DWORD pid, bool fullscreen, bool show, const Stats& st) {
+static void DebugDump(HWND fg, DWORD pid, bool onPrimary, bool fullscreen, bool show, const Stats& st) {
     if (!g_debug) return;
     static ULONGLONG lastDump = 0;
     ULONGLONG nowMs = GetTickCount64();
     if (nowMs - lastDump < 1000) return;
     lastDump = nowMs;
     wchar_t title[128] = L""; if (fg) GetWindowTextW(fg, title, 128);
-    DebugLog(L"fg pid=%lu exe=%ls title=\"%ls\" fullscreen=%d show=%d mode=%d | fps=%.1f ft=%.2f low=%.1f valid=%d | cpu=%.0f gpu=%d temp=%d",
-             pid, ExeName(pid).c_str(), title, fullscreen, show, g_cfg.mode, st.fps, st.ft, st.low, st.valid, g_cpuUsage, g_gpuUsage, g_gpuTemp);
+    DebugLog(L"fg pid=%lu exe=%ls title=\"%ls\" primary=%d fullscreen=%d show=%d mode=%d | fps=%.1f ft=%.2f low=%.1f valid=%d | cpu=%.0f gpu=%d temp=%d",
+             pid, ExeName(pid).c_str(), title, onPrimary, fullscreen, show, g_cfg.mode, st.fps, st.ft, st.low, st.valid, g_cpuUsage, g_gpuUsage, g_gpuTemp);
     UINT64 now = Now(), since = now - (UINT64)g_freq.QuadPart;
     AcquireSRWLockShared(&g_lock);
     for (auto& t : g_tr) {
@@ -657,18 +660,20 @@ static void Tick() {
     bool show = false, fullscreen = false;
     DWORD pid = 0;
     Stats st{};
-    if (g_cfg.visible && fg && fg != g_overlay && fg != g_main && !IsShellWindow(fg) &&
-        MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == primary) {
-        GetWindowThreadProcessId(fg, &pid);
+    if (fg) GetWindowThreadProcessId(fg, &pid);
+    HMONITOR mon = fg ? MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) : primary;
+    bool onPrimary = mon == primary;
+    MONITORINFO mi{ sizeof(mi) };
+    GetMonitorInfoW(mon, &mi);
+    if (g_cfg.visible && fg && fg != g_overlay && fg != g_main && !IsShellWindow(fg) && (onPrimary || g_cfg.allMonitors)) {
         if (g_cfg.mode == MODE_LIST) {
             std::wstring exe = ExeName(pid);
             if (!exe.empty() && IsRegistered(exe)) { show = true; st = GetStats(pid); }
         } else {
-            MONITORINFO mi{ sizeof(mi) };
-            GetMonitorInfoW(primary, &mi);
             RECT r; GetWindowRect(fg, &r);
             const RECT& m = mi.rcMonitor;
-            fullscreen = r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
+            const int tol = 4;  // モニタ座標が1px程度ずれている環境があるため少し許容
+            fullscreen = r.left <= m.left + tol && r.top <= m.top + tol && r.right >= m.right - tol && r.bottom >= m.bottom - tol;
             if (fullscreen) {
                 st = GetStats(pid);
                 if (st.valid) {
@@ -679,7 +684,19 @@ static void Tick() {
         }
     }
     if (show && (g_cfg.show & (SHOW_GPU | SHOW_GPUTEMP))) UpdateGpu();
-    DebugDump(fg, pid, fullscreen, show, st);
+    // 置き場所: ゲームの描画領域 (クライアント領域) の角。画面外にはみ出す部分は除く
+    if (show) {
+        RECT c; GetClientRect(fg, &c);
+        POINT tl{ c.left, c.top }, br{ c.right, c.bottom };
+        ClientToScreen(fg, &tl); ClientToScreen(fg, &br);
+        RECT cr{ tl.x, tl.y, br.x, br.y };
+        if (!IntersectRect(&g_area, &cr, &mi.rcMonitor)) g_area = mi.rcMonitor;
+    } else {
+        MONITORINFO pm{ sizeof(pm) };
+        GetMonitorInfoW(primary, &pm);
+        g_area = pm.rcMonitor;
+    }
+    DebugDump(fg, pid, onPrimary, fullscreen, show, st);
 
     if (show || !g_toast.empty()) {
         BuildLines(show ? &st : nullptr);
@@ -728,6 +745,8 @@ static void ShowMenu() {
     HMENU mode = CreatePopupMenu();
     AppendMenuW(mode, MF_STRING | (g_cfg.mode == MODE_AUTO ? MF_CHECKED : 0), ID_MODE_AUTO, L"全画面のゲームで自動表示");
     AppendMenuW(mode, MF_STRING | (g_cfg.mode == MODE_LIST ? MF_CHECKED : 0), ID_MODE_LIST, L"登録したゲームだけ表示");
+    AppendMenuW(mode, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(mode, MF_STRING | (g_cfg.allMonitors ? MF_CHECKED : 0), ID_ALLMON, L"サブモニタのゲームでも表示");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)mode, L"表示モード");
 
     HMENU games = CreatePopupMenu();
@@ -782,6 +801,7 @@ static void OnCommand(int id) {
     if (id == ID_VISIBLE) { g_cfg.visible = !g_cfg.visible; Toast(g_cfg.visible ? L"表示 ON" : L"表示 OFF"); }
     else if (id == ID_MODE_AUTO) { g_cfg.mode = MODE_AUTO; Toast(L"全画面で自動表示"); }
     else if (id == ID_MODE_LIST) { g_cfg.mode = MODE_LIST; Toast(L"登録ゲームのみ表示"); }
+    else if (id == ID_ALLMON) { g_cfg.allMonitors = !g_cfg.allMonitors; Toast(g_cfg.allMonitors ? L"全モニタで表示" : L"メインモニタだけ表示"); }
     else if (id >= ID_SHOW_BASE && id < ID_SHOW_BASE + 6) g_cfg.show ^= 1 << (id - ID_SHOW_BASE);
     else if (id >= ID_POS_BASE && id < ID_POS_BASE + 5) { g_cfg.pos = id - ID_POS_BASE; Toast(std::wstring(L"位置: ") + kPosNames[g_cfg.pos]); }
     else if (id >= ID_SIZE_BASE && id < ID_SIZE_BASE + 3) { g_cfg.size = id - ID_SIZE_BASE; Toast(std::wstring(L"サイズ: ") + kSizeNames[g_cfg.size]); }

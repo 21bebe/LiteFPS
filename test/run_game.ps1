@@ -1,5 +1,5 @@
 ﻿# 実ゲームを起動 → しばらく待つ → 画面キャプチャ + LiteFPSのデバッグログ抽出 → ゲーム終了
-param([string]$Url, [string]$Proc, [string]$Out, [int]$Settle = 20, [int]$Timeout = 90)
+param([string]$Url, [string]$Proc, [string]$Out, [int]$Settle = 20, [int]$Timeout = 90, [switch]$MoveToPrimary)
 Add-Type -AssemblyName System.Drawing
 Add-Type @'
 using System; using System.Text; using System.Runtime.InteropServices;
@@ -7,6 +7,7 @@ public class G {
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
   [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
   [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
@@ -27,6 +28,7 @@ Start-Sleep ([math]::Max(0, $Settle - 8))
 $p = Get-Process $Proc | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
 if (-not $p) { "no window for $Proc"; return }
 $hw = $p.MainWindowHandle
+if ($MoveToPrimary) { [G]::SetWindowPos($hw, [IntPtr]::Zero, 100, 100, 0, 0, 0x0001 -bor 0x0004) | Out-Null; "moved window to primary monitor" }
 function Focus-Game { for ($i = 0; $i -lt 3; $i++) { [G]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); [G]::SetForegroundWindow($hw) | Out-Null; [G]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero); Start-Sleep -Milliseconds 200 } }
 Focus-Game; Start-Sleep 5; Focus-Game; Start-Sleep 2
 $fgPid = 0; [G]::GetWindowThreadProcessId([G]::GetForegroundWindow(), [ref]$fgPid) | Out-Null
